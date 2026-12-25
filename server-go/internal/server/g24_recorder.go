@@ -60,6 +60,8 @@ type goRec struct {
 	// The embedder's schedule.
 	embedStop func()
 	embedDue  bool
+	// ingestRotatorOnce starts the server-side ingested-image quota pruner once.
+	ingestRotatorOnce sync.Once
 	// embedRun is ActivityEmbedder.running: one pass at a time (G266).
 	embedRun sync.Mutex
 }
@@ -94,6 +96,12 @@ func recorderChildEnv(env []string, on bool) []string {
 }
 
 func (s *Server) recOwned() bool { return s.recGo.on }
+
+// guiOwnsRecorder reports whether the native GUI shell runs the activity collector
+// and pushes data via /api/activity-recorder/ingest/* instead of server-side capture.
+func (s *Server) guiOwnsRecorder() bool {
+	return s.nodeEnvOn("ALMA_GUI_ACTIVITY_RECORDER") || os.Getenv("ALMA_GUI_ACTIVITY_RECORDER") == "1"
+}
 
 // nativeRecorderInNode is nodeServiceReason's native: Node auto-starts the
 // recorder on a native launch, unless the recorder is Go's.
@@ -291,18 +299,81 @@ func (s *Server) ensureIngestPipeline(ctx context.Context, _ bool) {
 	g.mu.Unlock()
 	an.Start()
 	s.embedStart()
+	s.startIngestRotator()
+}
+
+// startIngestRotator periodically enforces maxStorageBytes on server-managed ingested images.
+func (s *Server) startIngestRotator() {
+	s.recGo.ingestRotatorOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(30 * time.Minute)
+			defer ticker.Stop()
+			for range ticker.C {
+				s.pruneIngestStorage(context.Background())
+			}
+		}()
+	})
+}
+
+func (s *Server) pruneIngestStorage(ctx context.Context) {
+	db := s.DB()
+	if db == nil {
+		return
+	}
+	maxBytes := int64(10 * 1024 * 1024 * 1024)
+	if s.Settings != nil {
+		if st, err := s.Settings.Stored(ctx); err == nil && st != nil {
+			if cfg, ok := activity.RecorderConfig(s.recHome(), st.Val("activityRecorder")); ok && cfg != nil {
+				if n := jsonx.ToNumber(cfg.Val("maxStorageBytes")); n > 0 {
+					maxBytes = int64(n)
+				}
+			}
+		}
+	}
+	var total int64
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(SUM(size_bytes), 0) FROM activity_snapshots WHERE file_path != ''`).Scan(&total); err != nil || total <= maxBytes {
+		return
+	}
+	target := maxBytes * 85 / 100
+	rows, err := db.QueryContext(ctx, `SELECT id, file_path, size_bytes FROM activity_snapshots WHERE file_path != '' ORDER BY timestamp ASC LIMIT 500`)
+	if err != nil {
+		return
+	}
+	type victim struct {
+		id, path string
+		size     int64
+	}
+	var victims []victim
+	for rows.Next() {
+		var v victim
+		if rows.Scan(&v.id, &v.path, &v.size) == nil {
+			victims = append(victims, v)
+		}
+	}
+	_ = rows.Close()
+	for _, v := range victims {
+		if total <= target {
+			break
+		}
+		_ = os.Remove(v.path)
+		if _, err := db.ExecContext(ctx, `UPDATE activity_snapshots SET file_path = '', size_bytes = 0, storage_tier = 'pruned' WHERE id = ?`, v.id); err == nil {
+			total -= v.size
+		}
+	}
 }
 
 // startStack is the start route's three start()s.
 func (s *Server) startStack(rec *recorder.Recorder) {
-	rec.Start()
+	if !s.guiOwnsRecorder() {
+		rec.Start()
+	}
 	s.recGo.mu.Lock()
 	an := s.recGo.an
 	s.recGo.mu.Unlock()
 	an.Start()
 	s.embedStart()
+	s.startIngestRotator()
 }
-
 func (s *Server) stopStack() {
 	s.recGo.mu.Lock()
 	rec, an := s.recGo.rec, s.recGo.an
