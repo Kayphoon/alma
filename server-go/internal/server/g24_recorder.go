@@ -188,7 +188,7 @@ func (s *Server) goRecorder(ctx context.Context) (*recorder.Recorder, error) {
 	g.rec = rec
 	g.an = &activity.AnalyzerLoop{
 		Svc:          s.Activity,
-		IsUserActive: func() bool { return rec.IsUserActive(6_000) },
+		IsUserActive: func() bool { return s.isActivityUserActive(6 * time.Second) },
 		NodeAttempt:  s.analyzeAttemptNode,
 	}
 	if ms := testMs("ALMA_TEST_ACTIVITY_ANALYZER_MS"); ms > 0 {
@@ -234,12 +234,63 @@ func (s *Server) recorderState(ctx context.Context, ensure bool) (nodebridge.Act
 // recorderAnalyzer is the analyzer loop Go runs (built by goRecorder);
 // nil while the analyzer is Node's.
 func (s *Server) recorderAnalyzer() *activity.AnalyzerLoop {
-	if !s.recOwned() {
-		return nil
-	}
 	s.recGo.mu.Lock()
 	defer s.recGo.mu.Unlock()
 	return s.recGo.an
+}
+
+// isActivityUserActive checks local recorder, native power idle time, and any
+// recently-heartbeating remote GUI client devices.
+func (s *Server) isActivityUserActive(window time.Duration) bool {
+	s.recGo.mu.Lock()
+	rec := s.recGo.rec
+	s.recGo.mu.Unlock()
+	if rec != nil && rec.IsUserActive(float64(window.Milliseconds())) {
+		return true
+	}
+	if s.Activity != nil && s.Activity.IsAnyRemoteDeviceActive(window) {
+		return true
+	}
+	return false
+}
+
+// ingestOutputDir resolves where server-side ingested snapshot JPEGs are stored.
+func (s *Server) ingestOutputDir(ctx context.Context) string {
+	home := s.recHome()
+	if s.Settings != nil {
+		if st, err := s.Settings.Stored(ctx); err == nil && st != nil {
+			if cfg, ok := activity.RecorderConfig(home, st.Val("activityRecorder")); ok && cfg != nil {
+				if dir, ok := cfg.Val("outputDir").(string); ok && strings.TrimSpace(dir) != "" {
+					return strings.TrimSpace(dir)
+				}
+			}
+		}
+	}
+	return filepath.Join(home, ".alma", "activity-recorder")
+}
+
+// ensureIngestPipeline lazily starts AnalyzerLoop and Embedder when a remote
+// client ingests sessions/snapshots — even on headless servers where recOwned() is false.
+func (s *Server) ensureIngestPipeline(ctx context.Context, _ bool) {
+	if s.DB() == nil || s.Activity == nil {
+		return
+	}
+	g := &s.recGo
+	g.mu.Lock()
+	if g.an == nil {
+		g.an = &activity.AnalyzerLoop{
+			Svc:          s.Activity,
+			IsUserActive: func() bool { return s.isActivityUserActive(6 * time.Second) },
+			NodeAttempt:  s.analyzeAttemptNode,
+		}
+		if ms := testMs("ALMA_TEST_ACTIVITY_ANALYZER_MS"); ms > 0 {
+			g.an.FirstPass, g.an.Interval, g.an.Pause = ms, ms, -1
+		}
+	}
+	an := g.an
+	g.mu.Unlock()
+	an.Start()
+	s.embedStart()
 }
 
 // startStack is the start route's three start()s.
@@ -488,10 +539,7 @@ func (s *Server) embedStart() {
 				return
 			}
 			mu.Unlock()
-			g.mu.Lock()
-			rec := g.rec
-			g.mu.Unlock()
-			if rec != nil && rec.IsUserActive(6_000) {
+			if s.isActivityUserActive(6 * time.Second) {
 				mu.Lock()
 				if !stopped {
 					schedule(embedBusyRetry)
